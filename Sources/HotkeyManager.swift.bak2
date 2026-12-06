@@ -1,0 +1,188 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import CoreFoundation
+import ApplicationServices
+
+/// 全局快捷键：
+///  · ⌘C / ⌘V 本身完全保持系统原行为（不吞、不延迟、不合成）
+///  · ⌘C 后立即按 ⌘数字  → 把刚复制的内容存入编号槽位
+///  · ⌥⌘数字             → 粘贴该编号槽位
+///  · ⌘⇧V                → 纯文本粘贴（去掉富文本格式）
+///  · ⌘⇧K                → 打开悬浮搜索面板
+final class HotkeyManager {
+    /// 数字键 keyCode（ANSI 主键区 + 小键盘）
+    private let digitKeyCodes: [Int64: Int] = [
+        18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9, 29: 0,
+        83: 1, 84: 2, 85: 3, 86: 4, 87: 5, 88: 6, 89: 7, 90: 8, 91: 9, 92: 0
+    ]
+
+    private let copyKey: Int64 = 8   // C
+    private let pasteKey: Int64 = 9  // V
+    private let searchKey: Int64 = 40 // K
+    private let synthMarker: Int64 = 778899
+
+    /// ⌘C 之后允许按数字存入槽位的时间窗口
+    private let assignWindow: TimeInterval = 2.0
+
+    private var tap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    /// 事件监听专用线程：CGEventTap 回调绝不能跑在主线程，
+    /// 否则主线程渲染 UI / 写盘时会让系统超时禁用 tap，造成按键丢失。
+    private var eventThread: Thread?
+    private var eventRunLoop: CFRunLoop?
+    private let runLoopReady = DispatchSemaphore(value: 0)
+
+    private var pendingCopyAt: Date?
+    private let stateLock = NSLock()
+
+    /// AppDelegate 注入
+    var onAssignSlot: ((Int) -> Void)?
+    var onPasteSlot: ((Int) -> Void)?
+    var onPlainTextPaste: (() -> Void)?
+    var onOpenSearch: (() -> Void)?
+
+    private let callback: CGEventTapCallBack = { proxy, type, event, refcon in
+        guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+        let me = Unmanaged<HotkeyManager>.fromOpaque(refcon).takeUnretainedValue()
+        return me.handle(type: type, event: event)
+    }
+
+    /// 返回 false 表示事件监听创建失败（通常是未授予"输入监控"权限）
+    @discardableResult
+    func start() -> Bool {
+        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
+            | (1 << CGEventType.flagsChanged.rawValue)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                           place: .headInsertEventTap,
+                                           options: .defaultTap,
+                                           eventsOfInterest: mask,
+                                           callback: callback,
+                                           userInfo: refcon) else {
+            return false
+        }
+        tap = port
+
+        let thread = Thread { [weak self] in
+            guard let self = self else { return }
+            let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+            self.runLoopSource = src
+            let rl = CFRunLoopGetCurrent()
+            self.eventRunLoop = rl
+            CFRunLoopAddSource(rl, src, .commonModes)
+            CGEvent.tapEnable(tap: port, enable: true)
+            self.runLoopReady.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "com.clipboarddock.eventtap"
+        thread.stackSize = 512 * 1024
+        thread.start()
+        eventThread = thread
+        // 等待 runloop 就绪，最多 1 秒
+        _ = runLoopReady.wait(timeout: .now() + 1.0)
+        return true
+    }
+
+    func stop() {
+        if let tap = tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let rl = eventRunLoop, let src = runLoopSource {
+            CFRunLoopRemoveSource(rl, src, .commonModes)
+            CFRunLoopStop(rl)
+        }
+        tap = nil
+        runLoopSource = nil
+        eventRunLoop = nil
+        eventThread = nil
+    }
+
+    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // 跳过自己合成的粘贴事件，避免递归
+        if event.getIntegerValueField(.eventSourceUserData) == synthMarker {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // ---- 关键：⌘C / ⌘V 无条件放行，绝不吞、绝不延迟、绝不合成 ----
+        // 只有 keyDown 需要处理；keyUp 与 flagsChanged 一律直接放行。
+        guard type == .keyDown else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        let flags = event.flags
+        let cmd = flags.contains(.maskCommand)
+        let shift = flags.contains(.maskShift)
+        let alt = flags.contains(.maskAlternate)
+        let ctrl = flags.contains(.maskControl)
+        let plainCmd = cmd && !shift && !alt && !ctrl
+        let cmdShift = cmd && shift && !alt && !ctrl
+        let optCmd = cmd && alt && !shift && !ctrl
+
+        // ⌘C：仅记录时间用于槽位存入判断，事件原样放行
+        if plainCmd && key == copyKey {
+            stateLock.lock(); pendingCopyAt = Date(); stateLock.unlock()
+            return Unmanaged.passUnretained(event)
+        }
+
+        // ⌘V：完全不干预，直接放行给系统
+        if plainCmd && key == pasteKey {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // ⌘⇧V 纯文本粘贴 / ⌘⇧K 悬浮搜索
+        if cmdShift && (key == pasteKey || key == searchKey) {
+            let isPaste = key == pasteKey
+            DispatchQueue.main.async { [weak self] in
+                if isPaste { self?.onPlainTextPaste?() } else { self?.onOpenSearch?() }
+            }
+            return nil
+        }
+
+        // ⌥⌘数字：粘贴该编号槽位（不再劫持 ⌘V）
+        if optCmd, let slot = digitKeyCodes[key] {
+            DispatchQueue.main.async { [weak self] in self?.onPasteSlot?(slot) }
+            return nil
+        }
+
+        // ⌘数字：仅在"⌘C 后的 2 秒窗口"内劫持，用于存入槽位；
+        // 其余情况（浏览器切换标签等）一律放行。
+        if plainCmd, let slot = digitKeyCodes[key] {
+            stateLock.lock()
+            let at = pendingCopyAt
+            let isAssign = at.map { Date().timeIntervalSince($0) < assignWindow } ?? false
+            pendingCopyAt = nil
+            stateLock.unlock()
+            if isAssign {
+                DispatchQueue.main.async { [weak self] in self?.onAssignSlot?(slot) }
+                return nil
+            }
+        }
+
+        return Unmanaged.passUnretained(event)
+    }
+
+    /// 合成一次 ⌘V，让前台应用执行粘贴（仅用于"从槽位粘贴"与纯文本粘贴）
+    func synthesizePaste() {
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return }
+        let key = CGKeyCode(pasteKey)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return }
+        down.flags = CGEventFlags.maskCommand
+        up.flags = CGEventFlags.maskCommand
+        down.setIntegerValueField(CGEventField.eventSourceUserData, value: synthMarker)
+        up.setIntegerValueField(CGEventField.eventSourceUserData, value: synthMarker)
+        down.post(tap: CGEventTapLocation.cghidEventTap)
+        up.post(tap: CGEventTapLocation.cghidEventTap)
+    }
+
+    static func accessibilityTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+}

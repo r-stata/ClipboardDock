@@ -1,0 +1,160 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import Carbon.HIToolbox
+
+/// 全局快捷键 —— 系统级注册，彻底不使用 CGEventTap。
+///
+/// 关键：普通 ⌘C / ⌘V 完全不经过本 App，不做任何监听、拦截或合成，
+/// 因此不可能造成复制粘贴失效。这里只注册 ClipboardDock 自己需要的组合键。
+///
+///  · ⌥⌘数字   → 把当前剪贴板内容存入编号槽位
+///  · ⌥⌘⇧数字  → 粘贴该编号槽位
+///  · ⌘⇧V      → 纯文本粘贴（去掉富文本格式）
+///  · ⌘⇧K      → 打开悬浮搜索面板
+final class HotkeyManager {
+    private let synthMarker: Int64 = 778899
+
+    // 热键 ID 分区
+    private let baseAssign: UInt32 = 100   // ⌥⌘数字
+    private let basePaste: UInt32 = 200    // ⌥⌘⇧数字
+    private let idPlainPaste: UInt32 = 301 // ⌘⇧V
+    private let idSearch: UInt32 = 302     // ⌘⇧K
+
+    private var hotKeyRefs: [EventHotKeyRef] = []
+    private var eventHandlerRef: EventHandlerRef?
+    private var installed = false
+
+    /// 数字键 virtual keyCode（ANSI 主键区 + 小键盘）→ 槽位号
+    private let digitKeyCodes: [UInt32: Int] = [
+        18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9, 29: 0,
+        83: 1, 84: 2, 85: 3, 86: 4, 87: 5, 88: 6, 89: 7, 90: 8, 91: 9, 92: 0
+    ]
+
+    /// AppDelegate 注入
+    var onAssignSlot: ((Int) -> Void)?
+    var onPasteSlot: ((Int) -> Void)?
+    var onPlainTextPaste: (() -> Void)?
+    var onOpenSearch: (() -> Void)?
+
+    /// Carbon 事件回调（C 函数指针，走 userData 找回 self）
+    private let carbonHandler: EventHandlerUPP = { _, event, userData in
+        guard let userData, let event = event else { return OSStatus(eventNotHandledErr) }
+        let me = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+
+        var hkID = EventHotKeyID()
+        let status = GetEventParameter(event,
+                                       EventParamName(kEventParamDirectObject),
+                                       EventParamType(typeEventHotKeyID),
+                                       nil,
+                                       MemoryLayout<EventHotKeyID>.size,
+                                       nil,
+                                       &hkID)
+        guard status == noErr else { return OSStatus(eventNotHandledErr) }
+
+        me.dispatch(hkID.id)
+        return noErr
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        guard !installed else { return true }
+
+        let signature: OSType = 0x434C5044 // 'CLPD'
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+
+        let handlerStatus = InstallEventHandler(GetApplicationEventTarget(),
+                                                carbonHandler,
+                                                1,
+                                                &eventType,
+                                                selfPtr,
+                                                &eventHandlerRef)
+        guard handlerStatus == noErr else { return false }
+
+        // 数字热键：⌥⌘数字（存槽位）与 ⌥⌘⇧数字（粘贴槽位）
+        let modifiersAssign = UInt32(optionKey | cmdKey)
+        let modifiersPaste = UInt32(optionKey | cmdKey | shiftKey)
+        for (keyCode, slot) in digitKeyCodes {
+            register(keyCode: keyCode, modifiers: modifiersAssign, id: baseAssign + UInt32(slot), signature: signature)
+            register(keyCode: keyCode, modifiers: modifiersPaste, id: basePaste + UInt32(slot), signature: signature)
+        }
+
+        // ⌘⇧V 纯文本粘贴
+        register(keyCode: UInt32(kVK_ANSI_V),
+                 modifiers: UInt32(cmdKey | shiftKey),
+                 id: idPlainPaste,
+                 signature: signature)
+        // ⌘⇧K 悬浮搜索
+        register(keyCode: UInt32(kVK_ANSI_K),
+                 modifiers: UInt32(cmdKey | shiftKey),
+                 id: idSearch,
+                 signature: signature)
+
+        installed = true
+        return true
+    }
+
+    private func register(keyCode: UInt32, modifiers: UInt32, id: UInt32, signature: OSType) {
+        var hkID = EventHotKeyID(signature: signature, id: id)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(keyCode, modifiers, hkID,
+                                         GetApplicationEventTarget(), 0, &ref)
+        if status == noErr, let ref {
+            hotKeyRefs.append(ref)
+        }
+    }
+
+    private func dispatch(_ id: UInt32) {
+        if id == idPlainPaste {
+            DispatchQueue.main.async { [weak self] in self?.onPlainTextPaste?() }
+            return
+        }
+        if id == idSearch {
+            DispatchQueue.main.async { [weak self] in self?.onOpenSearch?() }
+            return
+        }
+        if id >= baseAssign && id < baseAssign + 10 {
+            let slot = Int(id - baseAssign)
+            DispatchQueue.main.async { [weak self] in self?.onAssignSlot?(slot) }
+            return
+        }
+        if id >= basePaste && id < basePaste + 10 {
+            let slot = Int(id - basePaste)
+            DispatchQueue.main.async { [weak self] in self?.onPasteSlot?(slot) }
+            return
+        }
+    }
+
+    func stop() {
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        hotKeyRefs.removeAll()
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+        installed = false
+    }
+
+    /// 合成一次 ⌘V，让前台应用执行粘贴（仅用于"从槽位粘贴"与纯文本粘贴）
+    func synthesizePaste() {
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return }
+        let key = CGKeyCode(kVK_ANSI_V)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return }
+        down.flags = CGEventFlags.maskCommand
+        up.flags = CGEventFlags.maskCommand
+        down.setIntegerValueField(CGEventField.eventSourceUserData, value: synthMarker)
+        up.setIntegerValueField(CGEventField.eventSourceUserData, value: synthMarker)
+        down.post(tap: CGEventTapLocation.cghidEventTap)
+        up.post(tap: CGEventTapLocation.cghidEventTap)
+    }
+
+    /// Carbon 热键不需要"输入监控"权限，仅辅助功能用于合成 ⌘V 时的窗口激活。
+    static func accessibilityTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+}
